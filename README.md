@@ -10,23 +10,61 @@
 
 데이터, 사전학습 가중치, 학습 결과는 저장소에 포함하지 않았습니다. 데이터는 [AI Hub](https://www.aihub.or.kr)에서 신청 후 내려받아야 합니다.
 
-## 계획: ResNet-50 + YOLOX-S + U-Net 병렬 파이프라인
+## 최종 결과: 세 모델 동시 실행 (`pipeline/`)
 
-아래 참조 코드는 데이터 형식과 모델 구조를 파악하는 데 쓰고, 실제 학습은 RTX 4070 SUPER(12GB) 한 장으로 가능한 CNN 모델로 합니다. 참조 코드의 TransFG(Vision Transformer)는 12GB에서 학습이 현실적으로 어려워 쓰지 않습니다.
+사진 한 장을 세 모델에 동시에 넣고, 부품과 손상을 연결해 한 화면(PNG)과 JSON으로 보여 줍니다.
 
-| 단계 | 참조 코드 모델 | 사용할 모델 | 출력 |
+| 단계 | 모델 | 출력 | 구분 |
 | --- | --- | --- | --- |
-| ① 차종 분류 | TransFG (ViT-B/16) | ResNet-50 (ImageNet 사전학습) | 차종 Top-3 |
-| ② 부품 탐지 | YOLOv5n | YOLOX-S (COCO 사전학습) | 부품 14종 박스 |
-| ③ 훼손 분할 | U-Net (ResNet34), 이진 모델 4개 | U-Net + ResNet-50 인코더, 5클래스 모델 1개 | 훼손 4종 픽셀 마스크 |
+| ① 차종 분류 | ResNet-50 | 차종 Top-3 | 이전 프로젝트 학습 모델 사용 |
+| ② 부품 탐지 | YOLOX-S | 부품 14종 박스 | 이전 프로젝트 학습 모델 사용 |
+| ③ 손상 분할 | U-Net + ResNet-50 인코더 | 손상 4종 픽셀 마스크 | **이번에 학습** |
 
-```
-                    ┌─▶ ① ResNet-50          ─▶ 차종 Top-3
-차량 사진 (1장) ────┼─▶ ② YOLOX-S (부품)    ─▶ 부품 박스   ─┐
-                    └─▶ ③ U-Net (ResNet-50) ─▶ 훼손 마스크 ─┴─▶ 결과 결합 ─▶ 부품별 훼손 리포트
+손상은 서로 겹칠 수 있어, 계획했던 "5클래스 중 1개" 대신 손상 4종을 각각 판단합니다(multilabel).
+
+### 평가 (학습·모델 선택에 쓰지 않은 500장, 평균 IoU)
+
+| 손상 | 1만 장 학습 | 402,141장 학습 |
+| --- | --- | --- |
+| 긁힘 Scratched | 51.2 | **58.1** |
+| 이격 Separated | 31.2 | **44.0** |
+| 찌그러짐 Crushed | 32.7 | **48.1** |
+| 파손 Breakage | 24.9 | **40.2** |
+| 평균 | 35.0 | **47.6** |
+
+- 500장의 모든 픽셀을 손상별로 모아 계산(512x512, 임계값 0.5). 파일명 끝 번호가 같은 사진은 학습과 평가에 함께 넣지 않았습니다.
+- 1만 장은 손상별로 고르게 뽑은 사진이고, 402,141장은 학습용 전체 사진(검증 번호와 겹치는 것 제외)입니다.
+- 계산 시간(RTX 4070 SUPER, 500장 중앙값, 파일 입출력 제외): 차례로 35.2ms, 동시에 **21.8ms**
+- 한계: 500장 중 332장에서 부품을 하나도 찾지 못했습니다. 비율은 부품 박스 넓이 기준입니다.
+
+### 실행
+
+Python 3.12, CUDA용 PyTorch를 먼저 설치한 뒤 실행합니다. 모델 파일 3개(`resnet50_car_classifier_best.pth`, `yolox_vehicle_best.pth`, `unet_damage_best.pth`)는 이 저장소의 **Releases**에서 받아 `models/weights/`에 넣습니다. `models/yolox`는 [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX)(Apache-2.0)를 이전 프로젝트에서 수정한 코드입니다.
+
+```bash
+pip install -r pipeline/requirements.txt
+
+# 1. 데이터 준비 (AI Hub 「차량 파손 이미지」 zip을 풀지 않고 사용)
+python pipeline/prepare_damage.py --root "<160. 차량파손 이미지 데이터>"   # 1만 장 + 검증 + 평가
+python pipeline/prepare_full.py   --root "<160. 차량파손 이미지 데이터>"   # 전체 학습 사진
+
+# 2. 학습 (멈추면 --resume)
+python pipeline/train_damage.py --batch 8
+python pipeline/train_full.py
+
+# 3. 평가
+python pipeline/evaluate.py
+
+# 4. 추론과 데모
+python pipeline/infer.py -i car.jpg --show
+python pipeline/app.py          # http://127.0.0.1:7860
 ```
 
-세 모델은 같은 이미지를 동시에 처리합니다. 부품 박스마다 그 안의 훼손 픽셀을 종류별로 세어 "프론트 범퍼: Scratched 12%"처럼 부품별 훼손 종류와 면적 비율을 결과 이미지와 JSON으로 출력합니다.
+### 데이터셋
+
+- 손상: [AI Hub 차량 파손 이미지](https://www.aihub.or.kr/aihubdata/data/view.do?dataSetSn=581)
+- 차종·부품: AI Hub 091. 차량외관 영상 데이터
+- AI Hub 이용 조건에 따라 원본 사진과 라벨은 저장소에 넣지 않았습니다.
 
 ## ① 차종 분류 — `vehicle_classification/`
 

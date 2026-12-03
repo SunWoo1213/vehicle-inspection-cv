@@ -1,0 +1,13 @@
+segmentation-models-pytorch==0.6.0
+numpy<2.3
+opencv-python
+pillow
+flask
+loguru
+tabulate
+psutil
+tqdm
+pycocotools
+thop
+ninja
+tensorboard
