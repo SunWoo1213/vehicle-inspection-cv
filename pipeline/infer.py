@@ -113,10 +113,10 @@ def combine(image, parts, masks, min_ratio=0.0005):
     rows = []
     for (index, name), area in report.items():
         if index is None:
-            rows.append({"part": None, "damage": name, "ratio_percent": None})
+            rows.append({"part": None, "part_index": None, "damage": name, "ratio_percent": None})
         else:
             x1, y1, x2, y2 = parts[index]["box"]
-            rows.append({"part": parts[index]["part"], "damage": name,
+            rows.append({"part": parts[index]["part"], "part_index": index, "damage": name,
                          "ratio_percent": 100 * area / ((x2 - x1) * (y2 - y1))})
     rows.sort(key=lambda r: (r["part"] is None, -(r["ratio_percent"] or 0)))
     return rows, {n: 100 * float(m.mean()) for n, m in masks.items() if m.any()}
@@ -130,48 +130,76 @@ def font(size):
     return ImageFont.load_default(size)
 
 
-def render(image, car, parts, masks, rows, ratios, path, width=600):
-    scale = width / image.width
-    height, gap = int(image.height * scale), 20
-    base = image.resize((width, height))
-    boxed = base.copy()
-    draw = ImageDraw.Draw(boxed)
-    for part in parts:
-        box = [v * scale for v in part["box"]]
-        text = f"{part['part']} {part['score'] * 100:.0f}%"
-        draw.rectangle(box, outline=(0, 230, 0), width=3)
-        draw.rectangle([box[0], box[1], box[0] + draw.textlength(text, font(15)) + 6, box[1] + 21], fill=(0, 130, 0))
-        draw.text((box[0] + 3, box[1]), text, font=font(15), fill="white")
-    painted = base.convert("RGBA")
-    for name, mask in masks.items():
-        layer = Image.new("RGBA", base.size, DAMAGE[name][1] + (255,))
-        layer.putalpha(Image.fromarray((mask * 130).astype(np.uint8)).resize(base.size))
-        painted = Image.alpha_composite(painted, layer)
+def render(image, car, parts, masks, rows, ratios, path, max_size=(1120, 800), panel=470):
+    """사진 한 장 위에 차종·부품·손상을 모두 겹쳐 그리고, 오른쪽에 정리한다."""
+    scale = min(max_size[0] / image.width, max_size[1] / image.height)
+    width, height, gap = int(image.width * scale), int(image.height * scale), 24
+    black, gray, green = (30, 30, 30), (110, 115, 125), (0, 140, 70)
 
-    black = (30, 30, 30)
-    columns = [
-        ("① 차종 (ResNet-50)", base, [(f"{i}. {n}  {v * 100:.1f}%", black) for i, (n, v) in enumerate(car, 1)]),
-        ("② 부품 (YOLOX)", boxed, [(f"{p['part']}  {p['score'] * 100:.0f}%", black) for p in parts] or [("찾은 부품 없음", black)]),
-        ("③ 손상 (U-Net)", painted.convert("RGB"),
-         [(f"{DAMAGE[n][0]}  {v:.1f}%", DAMAGE[n][1]) for n, v in ratios.items()] + [("(사진 전체 기준)", black)]
-         if ratios else [("찾은 손상 없음", black)]),
-    ]
-    lines = [f"{r['part']} — {DAMAGE[r['damage']][0]} {r['ratio_percent']:.1f}%" if r["part"]
-             else f"부품 미확인 — {DAMAGE[r['damage']][0]}" for r in rows] or ["손상 없음"]
-    text_height = max(len(c[2]) for c in columns) * 27 + 14
-    canvas = Image.new("RGB", (width * 3 + gap * 4, 64 + height + text_height + 58 + 28 * len(lines)), (245, 246, 248))
-    draw = ImageDraw.Draw(canvas)
-    for i, (title, picture, texts) in enumerate(columns):
-        x = gap + i * (width + gap)
-        draw.text((x, 14), title, font=font(25), fill=(20, 30, 50))
-        canvas.paste(picture, (x, 58))
-        for k, (text, color) in enumerate(texts):
-            draw.text((x, 66 + height + k * 27), text, font=font(19), fill=color)
-    y = 64 + height + text_height
-    draw.line([gap, y, canvas.width - gap, y], fill=(160, 160, 160), width=2)
-    draw.text((gap, y + 10), "연결 결과 (부품 상자 기준)", font=font(21), fill=(20, 30, 50))
-    for k, line in enumerate(lines):
-        draw.text((gap, y + 44 + k * 28), line, font=font(20), fill=black)
+    # 1) 손상 영역을 칠하고 테두리를 그린다
+    picture = image.resize((width, height)).convert("RGBA")
+    edges = []
+    for name, mask in masks.items():
+        small = cv2.resize(mask.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST)
+        layer = Image.new("RGBA", picture.size, DAMAGE[name][1] + (255,))
+        layer.putalpha(Image.fromarray(small * 110))
+        picture = Image.alpha_composite(picture, layer)
+        edges += [(c, DAMAGE[name][1]) for c in cv2.findContours(small, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]]
+    array = np.array(picture.convert("RGB"))
+    for contour, color in edges:
+        cv2.drawContours(array, [contour], -1, color, 2)
+    picture = Image.fromarray(array)
+
+    # 2) 부품 상자: 손상이 연결된 부품은 굵게
+    draw = ImageDraw.Draw(picture)
+    found = {}
+    for r in rows:
+        if r["part_index"] is not None:
+            found.setdefault(r["part_index"], []).append(r)
+    used, small_font = [], font(16)
+    for i in sorted(range(len(parts)), key=lambda k: k not in found):
+        part = parts[i]
+        x1, y1, x2, y2 = [v * scale for v in part["box"]]
+        draw.rectangle([x1, y1, x2, y2], outline=(0, 230, 0), width=5 if i in found else 2)
+        text = part["part"]
+        if i in found:
+            text += "  " + ", ".join(f"{DAMAGE[r['damage']][0]} {r['ratio_percent']:.1f}%" for r in found[i])
+        w, h = draw.textlength(text, small_font) + 10, 25
+        x = max(0, min(x1, width - w))
+        # 이름표가 서로 겹치지 않는 자리를 찾는다(자리가 없으면 상자만 표시)
+        for y in [y1 - h, y1, y2 - h, y2] + [y1 + k * h for k in range(1, 6)]:
+            box = (x, y, x + w, y + h)
+            if 0 <= y <= height - h and not any(
+                    box[0] < u[2] and u[0] < box[2] and box[1] < u[3] and u[1] < box[3] for u in used):
+                used.append(box)
+                draw.rectangle(box, fill=(0, 110, 60) if i in found else (60, 70, 80))
+                draw.text((x + 5, y + 2), text, font=small_font, fill="white")
+                break
+
+    # 3) 차종은 오른쪽 맨 위, 이어서 손상과 연결 결과
+    lines = [("차종", 22, gray), (f"{car[0][0].replace('_', ' ')}  {car[0][1] * 100:.1f}%", 28, black)]
+    lines += [(f"{i}. {n.replace('_', ' ')}  {v * 100:.1f}%", 17, gray) for i, (n, v) in enumerate(car[1:], 2)]
+    lines += [("", 12, black), ("부품별 손상 (부품 상자 넓이 기준)", 20, gray)]
+    for r in rows:
+        name = DAMAGE[r["damage"]][0]
+        lines.append((f"{r['part']} - {name} {r['ratio_percent']:.1f}%" if r["part"] else f"부품 미확인 - {name}",
+                      22, DAMAGE[r["damage"]][1]))
+    if not rows:
+        lines.append(("찾은 손상 없음", 22, black))
+    if ratios:
+        lines += [("", 12, black), ("손상 넓이 (사진 전체 기준)", 20, gray)]
+        lines += [(f"■ {DAMAGE[n][0]}  {v:.1f}%", 21, DAMAGE[n][1]) for n, v in ratios.items()]
+    lines += [("", 12, black), (f"찾은 부품 {len(parts)}개", 20, gray)]
+    names = [p["part"] + f" {p['score'] * 100:.0f}%" for p in parts]
+    lines += [("  ".join(names[k:k + 2]), 17, green) for k in range(0, len(names), 2)]
+    total = sum(size + 13 for _, size, _ in lines)
+    canvas = Image.new("RGB", (width + panel + gap * 3, max(height, total) + gap * 2), (245, 246, 248))
+    canvas.paste(picture, (gap, gap))
+    draw, y = ImageDraw.Draw(canvas), gap
+    for text, size, color in lines:
+        # 밝은 노랑은 흰 바탕에서 안 보이므로 글자만 어둡게
+        draw.text((width + gap * 2, y), text, font=font(size), fill=(190, 125, 0) if color == DAMAGE["Crushed"][1] else color)
+        y += size + 13
     canvas.save(path, format="PNG")
 
 
